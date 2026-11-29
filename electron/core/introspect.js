@@ -273,6 +273,12 @@ function clientConfig(conn) {
 /** Abre una conexión, ejecuta `fn` y la cierra pase lo que pase. */
 async function withClient(conn, fn) {
   const client = new Client(clientConfig(conn));
+  // Si el servidor corta la conexión a mitad de una consulta, pg rechaza la
+  // consulta en curso *y además* emite 'error' en el cliente. Sin un oyente,
+  // ese evento se convierte en una excepción no capturada que tumba el proceso
+  // principal. El rechazo de la consulta ya llega al usuario por el canal IPC,
+  // así que aquí basta con escucharlo.
+  client.on('error', () => { /* se informa a través de la consulta rechazada */ });
   await client.connect();
   try {
     // Con el search_path puesto, pg_get_viewdef y pg_get_triggerdef devuelven
