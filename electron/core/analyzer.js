@@ -11,6 +11,12 @@
  *
  * Lo que la IA no menciona queda fuera. Lo que marca como dudoso tampoco
  * entra: queda en "revisar" para que alguien lo mire.
+ *
+ * Opcionalmente (`suggestDdl`) la IA también propone DDL adicional para las
+ * tablas que eligió: lo que el script del catálogo no hace pero Odoo sí haría
+ * al instalar el módulo (por ejemplo, rellenar con false un Boolean nuevo).
+ * Ese SQL sí lo escribe la IA, así que se valida, se muestra aparte y solo
+ * entra en el script si alguien lo marca; si no, va comentado.
  */
 
 const EFFORT = 'high';
@@ -22,6 +28,9 @@ const DETAIL_CHARS = 240;
 // De estos tipos también se manda el SQL: su detalle no dice qué cambia, y su
 // definición suele aparecer tal cual en el `init()` o la migración del PR.
 const SQL_TYPES = new Set(['Vista', 'Vista mat.', 'Función', 'Trigger']);
+// Con sugerencias, también el de las columnas: ahí se ve si llegan con NOT
+// NULL o DEFAULT, que es justo lo que hay que revisar.
+const SUGGEST_SQL_TYPES = new Set([...SQL_TYPES, 'Columna']);
 const SQL_CHARS = 800;
 const PATCH_CHARS = 20000;
 const PR_CONTEXT_CHARS = 400000;
@@ -42,6 +51,20 @@ const BREVITY = `Responde en español y sé breve.
 - "missing": una frase por cambio esperado que no aparece.
 - "risks": como mucho 3, y solo riesgos concretos de aplicar lo incluido (NOT NULL sobre tablas con datos, cambios de tipo, bloqueos, datos que habría que migrar). Nada sobre lo que se descarta. Si no hay ninguno real, déjalo vacío. No repitas lo que ya dice el resumen.
 - No menciones en qué parte de la comparación estás ni comentes el propio análisis.`;
+
+// Reglas extra cuando se piden sugerencias de DDL adicional.
+const SUGGEST_RULES = `Sugerencias de DDL adicional ("suggestions"):
+Además de elegir diferencias, revisa las tablas de las diferencias que pones en "included" y propone sentencias adicionales cuando aplicar el script tal cual dejaría BD1 distinta de como la dejaría Odoo al instalar o actualizar el módulo del PR. El script solo copia la estructura del catálogo de BD2: no rellena datos ni conoce los default de Python.
+Casos típicos:
+- Boolean nuevo en una tabla que ya existe: ADD COLUMN deja NULL en las filas existentes, mientras que Odoo las llena con el default del campo (False si no indica otro). Sugiere \`UPDATE "tabla" SET "campo" = false WHERE "campo" IS NULL;\` (o el valor del default).
+- Otro campo nuevo con \`default=\` literal en el PR (Selection, Integer, Float, Monetary, Char) en una tabla que ya existe: rellenar las filas existentes con ese valor.
+- \`required=True\` cuya columna llega sin NOT NULL, o con NOT NULL pero sin DEFAULT sobre una tabla que ya existe: rellenar primero y después \`ALTER TABLE ... ALTER COLUMN ... SET NOT NULL\`.
+- \`index=True\` o una constraint del PR que la lista no trae y que BD1 necesitaría.
+Reglas:
+- Solo tablas de diferencias que pusiste en "included", y solo si puedes señalar el campo del PR que lo justifica. Las tablas nuevas (CREATE TABLE) están vacías: no necesitan UPDATE.
+- "sql": sentencias completas terminadas en punto y coma, sin esquema (el script ya fija search_path), con los nombres entre comillas dobles. Solo ALTER TABLE, UPDATE con WHERE, CREATE INDEX y COMMENT ON. Nunca DROP (salvo DROP DEFAULT o DROP NOT NULL), DELETE ni TRUNCATE.
+- "table": la tabla afectada, sin esquema. "issue": la inconsistencia en una frase que cite el campo, por ejemplo "is_main_image = fields.Boolean(default=False): las filas existentes quedarían en NULL".
+- No repitas lo que ya hace una diferencia de la lista. Si no hay nada que sugerir, deja la lista vacía.`;
 
 const SYSTEM_PROMPT = `Eres un DBA experto en PostgreSQL y en Odoo.
 
@@ -129,6 +152,31 @@ const RESULT_SCHEMA = {
   additionalProperties: false,
 };
 
+const SUGGESTIONS_SCHEMA = {
+  type: 'array',
+  items: {
+    type: 'object',
+    properties: {
+      table: { type: 'string' },
+      pr: { type: 'string' },
+      issue: { type: 'string' },
+      sql: { type: 'string' },
+    },
+    required: ['table', 'pr', 'issue', 'sql'],
+    additionalProperties: false,
+  },
+};
+
+/** Esquema de la respuesta, con o sin sugerencias de DDL adicional. */
+function resultSchema(suggest) {
+  if (!suggest) return RESULT_SCHEMA;
+  return {
+    ...RESULT_SCHEMA,
+    properties: { ...RESULT_SCHEMA.properties, suggestions: SUGGESTIONS_SCHEMA },
+    required: [...RESULT_SCHEMA.required, 'suggestions'],
+  };
+}
+
 // Cuando la comparación se reparte en partes, cada una escribe su resumen y
 // sus riesgos. Una última petición, corta y sin el código de los PRs, los une.
 const JOIN_SCHEMA = {
@@ -214,10 +262,10 @@ function prContext(prs, { patchChars = PATCH_CHARS, totalChars = PR_CONTEXT_CHAR
 }
 
 /** Una diferencia en una línea: id, tipo, estado, tabla, nombre, detalle [, SQL]. */
-function rowLine(row, sqlById = {}) {
+function rowLine(row, sqlById = {}, sqlTypes = SQL_TYPES) {
   const fields = [row.id, row.type, row.status, row.table, row.name,
     oneLine(row.detail, DETAIL_CHARS)];
-  if (SQL_TYPES.has(row.type) && sqlById[row.id]) {
+  if (sqlTypes.has(row.type) && sqlById[row.id]) {
     fields.push(`SQL: ${oneLine(sqlById[row.id], SQL_CHARS)}`);
   }
   return fields.join('\t');
@@ -233,7 +281,7 @@ function chunk(items, size) {
  * Petición a la API. Los PRs van primero y marcados para la caché: si hay
  * varias partes, la segunda y siguientes los leen de ahí.
  */
-function buildRequest({ model, run, context, rows, part, parts }) {
+function buildRequest({ model, run, context, rows, part, parts, suggest = false }) {
   const header = [
     '## Comparación',
     `BD1 (destino, se modifica): ${run.db1Name} · esquema ${run.db1Schema || 'public'}`,
@@ -250,10 +298,10 @@ function buildRequest({ model, run, context, rows, part, parts }) {
   return {
     model,
     max_tokens: MAX_TOKENS,
-    system: SYSTEM_PROMPT,
+    system: suggest ? `${SYSTEM_PROMPT}\n\n${SUGGEST_RULES}` : SYSTEM_PROMPT,
     output_config: {
       effort: EFFORT,
-      format: { type: 'json_schema', schema: RESULT_SCHEMA },
+      format: { type: 'json_schema', schema: resultSchema(suggest) },
     },
     messages: [{
       role: 'user',
@@ -265,7 +313,8 @@ function buildRequest({ model, run, context, rows, part, parts }) {
         },
         {
           type: 'text',
-          text: [...header, ...rows.map((row) => rowLine(row, run.sqlById))].join('\n'),
+          text: [...header, ...rows.map((row) => rowLine(row, run.sqlById,
+            suggest ? SUGGEST_SQL_TYPES : SQL_TYPES))].join('\n'),
         },
       ],
     }],
@@ -364,6 +413,7 @@ function mergeResults(results, rows) {
   const prs = new Map();
   const risks = new Set();
   const missing = [];
+  const suggestions = [];
 
   for (const result of results) {
     for (const item of result.review || []) {
@@ -381,6 +431,7 @@ function mergeResults(results, rows) {
     }
     (result.risks || []).forEach((risk) => risks.add(risk));
     missing.push(...(result.missing || []));
+    suggestions.push(...(result.suggestions || []));
   }
   for (const id of review.keys()) included.delete(id);
 
@@ -400,8 +451,79 @@ function mergeResults(results, rows) {
     review: [...review.values()],
     missing,
     risks: [...risks],
+    suggestions,
     warnings,
   };
+}
+
+// Lo único que puede proponer la IA como DDL adicional.
+const ALLOWED_START = /^(ALTER\s+TABLE|UPDATE|CREATE\s+(UNIQUE\s+)?INDEX|COMMENT\s+ON)\b/i;
+const FORBIDDEN = /\b(DELETE|TRUNCATE|GRANT|REVOKE|INSERT|COPY|EXECUTE)\b/i;
+
+/** Quita los literales de texto para no confundir su contenido con SQL. */
+function withoutLiterals(sql) {
+  return sql.replace(/'(?:[^']|'')*'/g, "''");
+}
+
+/**
+ * ¿Es seguro proponer este SQL? Devuelve el motivo si no lo es. Solo admite
+ * sentencias que añaden o rellenan: nada que borre datos ni objetos.
+ */
+function unsafeReason(sql) {
+  const code = withoutLiterals(sql);
+  const statements = code.split(';').map((part) => part.trim()).filter(Boolean);
+  if (!statements.length) return 'está vacío';
+  for (const statement of statements) {
+    if (!ALLOWED_START.test(statement)) return `no es ALTER TABLE, UPDATE, CREATE INDEX ni COMMENT ON`;
+    if (FORBIDDEN.test(statement)) return 'borra o mueve datos';
+    const drops = statement.match(/\bDROP\b(\s+\w+(\s+\w+)?)?/gi) || [];
+    if (drops.some((drop) => !/^DROP\s+(DEFAULT|NOT\s+NULL)$/i.test(drop.replace(/\s+/g, ' ')))) {
+      return 'borra objetos';
+    }
+    if (/^UPDATE\b/i.test(statement) && !/\bWHERE\b/i.test(statement)) return 'es un UPDATE sin WHERE';
+  }
+  return null;
+}
+
+/**
+ * Filtra las sugerencias de DDL adicional: solo tablas de lo que se aplica,
+ * solo SQL que no borre nada, sin repetidas. Cada una recibe un id estable
+ * (`sug:N`) para marcarla en la interfaz.
+ */
+function validateSuggestions(suggestions, rows, includedIds) {
+  const tables = new Set(rows.filter((row) => includedIds.has(row.id)).map((row) => row.table));
+  const seen = new Set();
+  const valid = [];
+  const warnings = [];
+  let outside = 0;
+
+  for (const item of suggestions) {
+    const table = String(item.table || '').replace(/"/g, '').split('.').pop().trim();
+    const sql = String(item.sql || '').trim();
+    if (!tables.has(table)) {
+      outside += 1;
+      continue;
+    }
+    const reason = unsafeReason(sql);
+    if (reason) {
+      warnings.push(`Se descartó una sugerencia para ${table} porque ${reason}.`);
+      continue;
+    }
+    const key = sql.replace(/\s+/g, ' ').toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    valid.push({
+      id: `sug:${valid.length + 1}`,
+      table,
+      pr: String(item.pr || ''),
+      issue: String(item.issue || ''),
+      sql: /;\s*$/.test(sql) ? sql : `${sql};`,
+    });
+  }
+  if (outside) {
+    warnings.push(`Se descartaron ${outside} sugerencia(s) de DDL sobre tablas que no se aplican.`);
+  }
+  return { suggestions: valid, warnings };
 }
 
 const FK_RE = /REFERENCES\s+(?:"?[\w$]+"?\.)?"?([\w$]+)"?\s*\(/gi;
@@ -459,7 +581,7 @@ function addUsage(total, usage = {}) {
  * @param {object[]} options.prs   PRs leídos con `fetchPullRequest`
  */
 async function analyze({
-  client, model, run, prs, signal, onProgress = () => {},
+  client, model, run, prs, signal, onProgress = () => {}, suggestDdl = false,
   rowsPerRequest = ROWS_PER_REQUEST, now = () => new Date().toISOString(),
 }) {
   if (!prs.length) throw new Error('Indica al menos un PR.');
@@ -477,6 +599,7 @@ async function analyze({
       : 'Claude está analizando las diferencias…');
     const message = await callClaude(client, buildRequest({
       model, run, context: context.text, rows, part: index + 1, parts: parts.length,
+      suggest: suggestDdl,
     }), { signal });
     addUsage(usage, message.usage);
     if (message.model) servedBy.add(message.model);
@@ -502,6 +625,9 @@ async function analyze({
     }
   }
   const includedIds = new Set(merged.included.map((item) => item.id));
+  const checked = validateSuggestions(merged.suggestions, run.rows, includedIds);
+  merged.suggestions = checked.suggestions;
+  merged.warnings.push(...checked.warnings);
   if (context.truncated.length) {
     merged.warnings.push(`El código de ${context.truncated.join(', ')} no cupo entero y se `
       + 'recortó: la IA no lo vio completo.');
@@ -521,6 +647,7 @@ async function analyze({
     })),
     ...merged,
     warnings: [...merged.warnings, ...dependencyWarnings(run.rows, run.sqlById, includedIds)],
+    suggestDdl: Boolean(suggestDdl),
     parts: parts.length,
     usage,
   };
@@ -536,7 +663,11 @@ module.exports = {
   mergeResults,
   prContext,
   readResult,
+  resultSchema,
   rowLine,
+  unsafeReason,
+  validateSuggestions,
   RESULT_SCHEMA,
+  SUGGEST_RULES,
   SYSTEM_PROMPT,
 };

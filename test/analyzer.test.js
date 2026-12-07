@@ -290,3 +290,76 @@ test('avisa del trigger cuya función nueva no se incluyó', () => {
 
   assert.deepEqual(dependencyWarnings(rows, sql, new Set(rows.map((r) => r.id))), []);
 });
+
+// --- DDL adicional sugerido -------------------------------------------
+
+const { unsafeReason, validateSuggestions } = require('../electron/core/analyzer');
+
+const SUG_BOOL = {
+  table: 'res_partner', pr: 'acme/odoo-int#7',
+  issue: 'x_activo = fields.Boolean(default=False): las filas existentes quedarían en NULL',
+  sql: 'UPDATE "res_partner" SET "x_rut" = false WHERE "x_rut" IS NULL',
+};
+
+test('sin la opción, la petición no pide sugerencias ni manda el SQL de las columnas', async () => {
+  const client = clienteFalso([respuesta(resultado())]);
+  const analysis = await analyze({ client, model: 'm', run: comparacion(), prs: [PR] });
+  const { params } = client.calls[0];
+
+  assert.doesNotMatch(params.system, /suggestions/);
+  assert.equal(params.output_config.format.schema.properties.suggestions, undefined);
+  assert.doesNotMatch(params.messages[0].content[1].text, /ADD COLUMN "x_rut"/);
+  assert.deepEqual(analysis.suggestions, []);
+  assert.equal(analysis.suggestDdl, false);
+});
+
+test('con la opción, pide sugerencias y se quedan solo las válidas de tablas aplicadas', async () => {
+  const client = clienteFalso([respuesta(resultado({
+    suggestions: [
+      SUG_BOOL,
+      { ...SUG_BOOL },                                                  // repetida
+      { ...SUG_BOOL, table: 'stock_move', sql: 'UPDATE stock_move SET x_prueba = 0 WHERE x_prueba IS NULL;' },
+      { ...SUG_BOOL, sql: 'ALTER TABLE "res_partner" DROP COLUMN "x_rut";' },
+    ],
+  }))]);
+  const analysis = await analyze({
+    client, model: 'm', run: comparacion(), prs: [PR], suggestDdl: true,
+  });
+  const { params } = client.calls[0];
+
+  assert.match(params.system, /Sugerencias de DDL adicional/);
+  assert.ok(params.output_config.format.schema.required.includes('suggestions'));
+  // Para revisar NULL/DEFAULT la IA necesita ver el ADD COLUMN.
+  assert.match(params.messages[0].content[1].text, /ADD COLUMN "x_rut"/);
+
+  assert.equal(analysis.suggestDdl, true);
+  assert.deepEqual(analysis.suggestions, [{
+    id: 'sug:1', table: 'res_partner', pr: 'acme/odoo-int#7', issue: SUG_BOOL.issue,
+    sql: `${SUG_BOOL.sql};`,
+  }]);
+  assert.ok(analysis.warnings.some((w) => /1 sugerencia\(s\) de DDL sobre tablas que no se aplican/.test(w)));
+  assert.ok(analysis.warnings.some((w) => /res_partner porque borra objetos/.test(w)));
+});
+
+test('solo admite SQL que añade o rellena, nunca que borre', () => {
+  assert.equal(unsafeReason('UPDATE "t" SET "b" = false WHERE "b" IS NULL;'), null);
+  assert.equal(unsafeReason('ALTER TABLE t ALTER COLUMN b SET DEFAULT false; ALTER TABLE t ALTER COLUMN b SET NOT NULL;'), null);
+  assert.equal(unsafeReason('ALTER TABLE t ALTER COLUMN b DROP NOT NULL;'), null);
+  assert.equal(unsafeReason('CREATE INDEX t__b_index ON t (b);'), null);
+  assert.equal(unsafeReason("COMMENT ON COLUMN t.b IS 'no DROP; ni DELETE';"), null);
+
+  assert.match(unsafeReason('UPDATE t SET b = false;'), /sin WHERE/);
+  assert.match(unsafeReason('ALTER TABLE t DROP COLUMN b;'), /borra objetos/);
+  assert.match(unsafeReason('DROP TABLE t;'), /no es ALTER TABLE/);
+  assert.match(unsafeReason('UPDATE t SET b = 1 WHERE b IS NULL; DELETE FROM t WHERE true;'), /no es ALTER TABLE/);
+  assert.match(unsafeReason('ALTER TABLE t ADD COLUMN c int; TRUNCATE t;'), /no es ALTER TABLE/);
+  assert.match(unsafeReason('   '), /vacío/);
+});
+
+test('las sugerencias aceptan la tabla con esquema o comillas', () => {
+  const rows = comparacion().rows;
+  const { suggestions } = validateSuggestions(
+    [{ ...SUG_BOOL, table: 'public."res_partner"' }], rows, new Set(['col_add:res_partner:x_rut']),
+  );
+  assert.equal(suggestions[0].table, 'res_partner');
+});

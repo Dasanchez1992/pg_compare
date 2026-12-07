@@ -881,6 +881,7 @@ function shared(a, b) {
  */
 function buildScript({
   db1Name, db2Name, sqlById, selectedIds, schema = 'public', notes = [], commentsById = {},
+  suggestions = [], suggestionIds = [],
 }) {
   const selected = new Set(selectedIds);
   const lines = [
@@ -912,6 +913,24 @@ function buildScript({
     }
   }
   if (included === 0) lines.push('-- (No se seleccionó ningún cambio)');
+
+  // DDL adicional que propuso la IA. Va al final, cuando ya existen las
+  // columnas que rellena. Lo no marcado queda comentado, como propuesta.
+  if (suggestions.length) {
+    const marked = new Set(suggestionIds);
+    const oneLine = (text) => String(text).replace(/\s*\n\s*/g, ' ');
+    lines.push('',
+      '-- ------------------------------------------------------------',
+      '-- DDL adicional sugerido por la IA (no sale del catálogo).',
+      '-- Las sugerencias que no marcaste van comentadas.',
+      '-- ------------------------------------------------------------');
+    for (const item of suggestions) {
+      const active = marked.has(item.id);
+      lines.push(`-- ${active ? '' : '[sin marcar] '}${item.table} · ${oneLine(item.pr)}: ${oneLine(item.issue)}`);
+      lines.push(active ? item.sql
+        : item.sql.split('\n').map((line) => `-- ${line}`).join('\n'));
+    }
+  }
 
   lines.push('', 'COMMIT;');
   return lines.join('\n');

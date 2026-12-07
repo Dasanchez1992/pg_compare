@@ -372,7 +372,9 @@
 
           button.disabled = true;
           try {
-            const updated = await window.api.runs.script({ id: run.id, selectedIds });
+            const suggestionIds = $$('[data-sug]', root)
+              .filter((box) => box.checked).map((box) => box.dataset.sug);
+            const updated = await window.api.runs.script({ id: run.id, selectedIds, suggestionIds });
             script = updated.script;
             hasScript = true;
             run.hasScript = true;
@@ -451,6 +453,7 @@
             return;
           }
           const nPrs = prsText.split(/[\s,;]+/).filter(Boolean).length;
+          const suggestDdl = $('#ai-suggest', root).checked;
           const ok = await window.api.confirm({
             title: 'Análisis con IA',
             message: `¿Analizar ${run.totalChanges} diferencias contra `
@@ -458,7 +461,9 @@
             detail: 'Se leerán los PRs en GitHub y se enviarán a la API de Claude (Anthropic) '
               + 'las diferencias de esta comparación junto con el código de los PRs; los '
               + 'datos de las tablas no se envían. La selección actual se reemplaza por la '
-              + 'que haga la IA.',
+              + 'que haga la IA.'
+              + (suggestDdl ? ' También propondrá DDL adicional, que no entra en el script '
+                + 'hasta que lo marques.' : ''),
             confirmLabel: 'Analizar',
           });
           if (!ok) return;
@@ -471,10 +476,12 @@
             aiStatusText.textContent = message;
           });
           try {
-            const updated = await window.api.ai.analyze({ id: run.id, prsText });
-            const { included, review } = updated.analysis;
+            const updated = await window.api.ai.analyze({ id: run.id, prsText, suggestDdl });
+            const { included, review, suggestions = [] } = updated.analysis;
             notify(`Análisis listo: ${included.length} diferencia(s) a aplicar y `
-              + `${review.length} a revisar. El script ya está generado con esa selección.`);
+              + `${review.length} a revisar. El script ya está generado con esa selección.`
+              + (suggestions.length ? ` Hay ${suggestions.length} sugerencia(s) de DDL `
+                + 'adicional para revisar.' : ''));
             window.App.render();
           } catch (error) {
             notify(error.message, 'error');
@@ -554,6 +561,14 @@
         <div class="muted">Uno por línea: la dirección del PR o <code>dueño/repo#número</code>${
           github.defaultRepo ? raw(html`, o <code>#número</code> para ${github.defaultRepo}`) : ''}.</div>
 
+        <div class="check">
+          <input id="ai-suggest" type="checkbox" ${analysis && analysis.suggestDdl ? raw('checked') : ''}>
+          <label for="ai-suggest">Sugerir DDL adicional</label>
+        </div>
+        <div class="muted">Además del análisis, la IA propone SQL para las tablas que se aplican
+          cuando el script dejaría la base distinta de como la dejaría Odoo; por ejemplo, un
+          Boolean nuevo que quedaría en NULL en vez de false. Se revisan y se marcan a mano.</div>
+
         <div class="form-actions">
           <button type="button" class="btn" id="ai-run" ${ai.hasKey ? '' : raw('disabled')}>
             🤖 ${analysis ? 'Volver a analizar' : 'Analizar con IA'}</button>
@@ -630,6 +645,8 @@
 
         ${a.risks.length ? raw(html`<h3>Riesgos</h3>${lista(a.risks)}`) : ''}
 
+        ${suggestionsHtml(run)}
+
         ${a.missing.length ? raw(html`
           <h3>Esperado y no encontrado (${a.missing.length})</h3>
           <p class="muted">BD1 ya los tiene o BD2 no tiene el PR aplicado.</p>
@@ -642,6 +659,35 @@
               <li><strong>${pr.ref}</strong>: <span class="ai-pre">${pr.dbChanges}</span></li>`))}</ul>
           </details>`) : ''}
       </div>`;
+  }
+
+  /**
+   * DDL adicional que propuso la IA. Lo marcado entra en el script al
+   * generarlo; lo demás va comentado.
+   */
+  function suggestionsHtml(run) {
+    const a = run.analysis;
+    const suggestions = a.suggestions || [];
+    if (!a.suggestDdl) return '';
+    if (!suggestions.length) {
+      return raw(html`<h3>DDL adicional sugerido</h3>
+        <p class="muted">La IA no encontró nada que añadir al script.</p>`);
+    }
+    const marked = new Set(run.selectedSuggestionIds || []);
+    return raw(html`
+      <h3>DDL adicional sugerido (${suggestions.length})
+        <span class="muted">· lo escribe la IA: marca lo que quieras y pulsa «Generar script»</span></h3>
+      <div class="ai-suggestions">${suggestions.map((item) => raw(html`
+        <div class="ai-suggestion">
+          <div class="check" style="margin-top:0;">
+            <input type="checkbox" id="${item.id}" data-sug="${item.id}"
+              ${marked.has(item.id) ? raw('checked') : ''}>
+            <label for="${item.id}">${item.table}</label>
+            <span class="muted">${item.pr}</span>
+          </div>
+          <div class="det">${item.issue}</div>
+          <pre>${item.sql}</pre>
+        </div>`))}</div>`);
   }
 
   /** El análisis en texto plano, para pegarlo en un ticket o un correo. */
@@ -664,6 +710,8 @@
       `A aplicar (${a.included.length}):`, ...a.included.map(linea), '',
       ...seccion(`A revisar (${a.review.length}):`, a.review.map(linea)),
       ...seccion('Riesgos:', a.risks.map((r) => `- ${r}`)),
+      ...seccion('DDL adicional sugerido:', (a.suggestions || [])
+        .map((sug) => `- ${sug.table} (${sug.pr}): ${sug.issue}\n  ${sug.sql.replace(/\n/g, '\n  ')}`)),
       ...seccion('Esperado y no encontrado:',
         a.missing.map((m) => `- ${m.pr} · ${m.object}: ${m.note}`)),
       ...seccion('Cambios en la base por PR:',

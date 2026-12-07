@@ -261,9 +261,12 @@ function registerIpc({ store, cipher, logger, getWindow }) {
   });
 
   /** Arma el script con los cambios marcados y lo guarda en el historial. */
-  on('runs:script', ({ id, selectedIds }) => {
+  on('runs:script', ({ id, selectedIds, suggestionIds = [] }) => {
     const run = store.getRun(id);
     if (!run) throw new Error('Esa comparación ya no existe.');
+    const suggestions = (run.analysis && run.analysis.suggestions) || [];
+    const known = new Set(suggestions.map((item) => item.id));
+    const markedSuggestions = suggestionIds.filter((sid) => known.has(sid));
     const script = buildScript({
       db1Name: run.db1Name,
       db2Name: run.db2Name,
@@ -273,8 +276,10 @@ function registerIpc({ store, cipher, logger, getWindow }) {
       // Si hubo análisis con IA, lo que eligió conserva su porqué.
       commentsById: run.analysis ? Object.fromEntries(run.analysis.included
         .map((item) => [item.id, `${item.pr}: ${item.reason}`])) : {},
+      suggestions,
+      suggestionIds: markedSuggestions,
     });
-    return store.saveScript(id, script, selectedIds);
+    return store.saveScript(id, script, selectedIds, markedSuggestions);
   });
 
   /** Guarda el script en disco con el diálogo del sistema. */
@@ -339,7 +344,7 @@ function registerIpc({ store, cipher, logger, getWindow }) {
    * Lee los PRs, le pide a Claude que filtre las diferencias y deja el script
    * armado con lo que eligió. Devuelve la comparación actualizada.
    */
-  on('ai:analyze', async ({ id, prsText }, event) => {
+  on('ai:analyze', async ({ id, prsText, suggestDdl = false }, event) => {
     if (analysisController) throw new Error('Ya hay un análisis en curso.');
     const run = store.getRun(id);
     if (!run) throw new Error('Esa comparación ya no existe.');
@@ -371,11 +376,12 @@ function registerIpc({ store, cipher, logger, getWindow }) {
         prs,
         signal: analysisController.signal,
         onProgress: say,
+        suggestDdl: Boolean(suggestDdl),
       });
       analysis.prsText = prsText;
       const { usage } = analysis;
       logger.info(`Análisis listo: ${analysis.included.length} a aplicar, `
-        + `${analysis.review.length} a revisar · tokens: ${usage.input} entrada, `
+        + `${analysis.review.length} a revisar, ${analysis.suggestions.length} DDL sugerido · tokens: ${usage.input} entrada, `
         + `${usage.cacheRead} de caché, ${usage.output} salida.`);
 
       store.saveAnalysis(run.id, analysis);
@@ -395,8 +401,11 @@ function registerIpc({ store, cipher, logger, getWindow }) {
         // Cada sentencia lleva delante el PR y el motivo por el que entró.
         commentsById: Object.fromEntries(analysis.included
           .map((item) => [item.id, `${item.pr}: ${item.reason}`])),
+        // Las sugerencias salen comentadas hasta que alguien las marque.
+        suggestions: analysis.suggestions,
+        suggestionIds: [],
       });
-      return store.saveScript(run.id, script, selectedIds);
+      return store.saveScript(run.id, script, selectedIds, []);
     } catch (error) {
       if (analysisController.signal.aborted) throw new Error('Análisis cancelado.');
       throw claudeError(error, ai.model);

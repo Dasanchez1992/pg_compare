@@ -1030,3 +1030,30 @@ test('buildScript añade las notas a la cabecera y el porqué delante de cada ca
   assert.match(script, /-- acme\/odoo-int#7: campo x\nALTER TABLE "t" ADD COLUMN "x" text;/);
   assert.doesNotMatch(script, /no se usa/);
 });
+
+test('el DDL sugerido por la IA va al final: lo marcado activo y lo demás comentado', () => {
+  const { buildScript } = require('../electron/core/diff');
+  const script = buildScript({
+    db1Name: 'prod', db2Name: 'dev', schema: 'public',
+    sqlById: { a: 'ALTER TABLE "t" ADD COLUMN "b" boolean;' },
+    selectedIds: ['a'],
+    suggestions: [
+      { id: 'sug:1', table: 't', pr: 'acme/x#1', issue: 'b sin default', sql: 'UPDATE "t" SET "b" = false WHERE "b" IS NULL;' },
+      { id: 'sug:2', table: 't', pr: 'acme/x#1', issue: 'índice', sql: 'CREATE INDEX "t__b_index"\nON "t" ("b");' },
+    ],
+    suggestionIds: ['sug:1'],
+  });
+
+  const add = script.indexOf('ADD COLUMN "b"');
+  const update = script.indexOf('\nUPDATE "t" SET "b" = false');
+  assert.ok(add > 0 && update > add, script);
+  assert.match(script, /-- \[sin marcar\] t · acme\/x#1: índice\n-- CREATE INDEX "t__b_index"\n-- ON "t" \("b"\);/);
+  assert.ok(script.indexOf('COMMIT;') > update);
+});
+
+test('sin sugerencias el script no cambia', () => {
+  const { buildScript } = require('../electron/core/diff');
+  const params = { db1Name: 'p', db2Name: 'd', sqlById: { a: 'SELECT 1;' }, selectedIds: ['a'] };
+  assert.equal(buildScript({ ...params, suggestions: [] }), buildScript(params));
+  assert.doesNotMatch(buildScript(params), /DDL adicional/);
+});

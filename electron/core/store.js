@@ -367,7 +367,9 @@ class Store {
   getRun(id) {
     const run = this.data.runs.find((r) => r.id === Number(id));
     if (!run) return null;
-    let payload = { rows: [], sqlById: {}, script: '', selectedIds: [], analysis: null };
+    let payload = {
+      rows: [], sqlById: {}, script: '', selectedIds: [], selectedSuggestionIds: [], analysis: null,
+    };
     try {
       payload = { ...payload, ...readJson(this.#runFile(run.id)) };
     } catch { /* el archivo pesado se perdió: se muestra el índice igualmente */ }
@@ -406,13 +408,14 @@ class Store {
   }
 
   /** Guarda el script generado y la selección que lo produjo. */
-  saveScript(id, script, selectedIds) {
+  saveScript(id, script, selectedIds, suggestionIds = []) {
     const run = this.data.runs.find((r) => r.id === Number(id));
     if (!run) throw new Error('Esa comparación ya no existe.');
 
     const payload = readJson(this.#runFile(run.id));
     payload.script = script;
     payload.selectedIds = selectedIds;
+    payload.selectedSuggestionIds = suggestionIds;
     writeJson(this.#runFile(run.id), payload);
 
     run.hasScript = Boolean(script);

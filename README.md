@@ -202,6 +202,28 @@ comprueba las dependencias de lo elegido y avisa si, por ejemplo, una clave
 foránea apunta a una tabla nueva que quedó fuera, o un trigger usa una
 función nueva que no se incluyó.
 
+### DDL adicional sugerido (opcional)
+
+El script copia la estructura de BD2, pero no lo que Odoo hace con los datos
+al instalar un módulo. El caso típico: un campo `Boolean` nuevo en una tabla
+con registros. `ADD COLUMN` deja `NULL` en las filas que ya existen, mientras
+que Odoo las habría llenado con `false`.
+
+Si marcas **Sugerir DDL adicional** antes de analizar, la IA revisa las tablas
+de lo que se aplica y propone SQL para esos casos: rellenar un Boolean o un
+campo con `default=`, `SET NOT NULL` en un `required=True`, un índice que
+falta… Cada sugerencia lleva la tabla, el PR y el motivo.
+
+Este SQL sí lo escribe la IA, así que tiene estas salvaguardas:
+
+- Solo se aceptan sugerencias sobre tablas de diferencias que se aplican.
+- Solo se acepta `ALTER TABLE`, `UPDATE` con `WHERE`, `CREATE INDEX` y
+  `COMMENT ON`. Se descarta, con aviso, cualquier `DROP` que no sea
+  `DROP DEFAULT` o `DROP NOT NULL`, y cualquier `DELETE` o `TRUNCATE`.
+- Nada entra solo. Marcas las sugerencias que quieras y pulsas **Generar
+  script**. Van al final del script, después de crear las columnas, y las que
+  no marcaste quedan comentadas como referencia.
+
 Qué se envía a Anthropic: la lista de diferencias (nombres de objetos, tipos
 y, para vistas, funciones y triggers, su definición) y, de cada PR, el
 título, la descripción y el diff de los archivos que pueden cambiar la base
